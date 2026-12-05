@@ -40,6 +40,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=backend /app/target/release/server /app/server
 COPY --from=frontend /app/web/build /app/static
+# `AppState.kanban_config` is read at runtime from `RUSTNOTE_KANBAN_CONFIG_PATH`
+# (default "./config/kanban.yaml", i.e. /app/config/kanban.yaml given WORKDIR
+# /app) — unlike docs/ (embedded via include_str! at compile time, copied into
+# the *backend* build stage above), this is a runtime file and must exist in
+# the final image too. A missing file degrades silently to zero swimlanes
+# (never fails boot), so forgetting this line doesn't crash the server, it
+# just makes every kanban board render with no columns.
+COPY config/ /app/config/
 
 # Git sha baked in by CI (docker-publish passes --build-arg GIT_SHA=${github.sha});
 # surfaced at GET /api/version and in the Settings footer. Defaults to "dev".
