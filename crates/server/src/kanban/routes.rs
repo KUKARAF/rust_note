@@ -207,7 +207,13 @@ async fn patch_ticket(
 
     let mut changed = false;
     if let Some(stage) = &patch.stage {
-        fm.set("kanban_stage", stage);
+        // Reuse the same mutation `move_kanban_ticket` (MCP) uses — sets
+        // `kanban_stage`, appends a `kanban_stage_history` entry, and a
+        // "moved to <stage>" body line — so the audit trail exists
+        // regardless of which path (human REST, AI MCP) moved the ticket.
+        // No transition-graph validation here, per the "Enforcement split":
+        // this is still the free-form human path.
+        super::apply_move(&mut fm, stage, "human", None);
         changed = true;
     }
     if let Some(urgent) = patch.urgent {
@@ -457,6 +463,22 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(patched2.stage, "done");
+
+        // Regression: the REST PATCH path must append `kanban_stage_history`
+        // the same way `move_kanban_ticket` (MCP) does — not just bump
+        // `kanban_updated_at`/`kanban_last_actor` — so a human drag-and-drop
+        // move in the web UI leaves the same audit trail an AI-driven move
+        // would. (Caught by manually walking the whole lifecycle through the
+        // real REST API before this fix: `kanban_stage_history` was silently
+        // never written by PATCH.)
+        let rel_path = crate::notes::fs_store::note_id_to_path(&created.id);
+        let content = state.notes_repo.read_file(&rel_path).unwrap().unwrap();
+        let fm = rust_note_core::frontmatter::Frontmatter::parse(&content);
+        let history = fm.get("kanban_stage_history").unwrap();
+        assert!(
+            history.contains("blocked@human@") && history.contains("done@human@"),
+            "expected both stage moves in history, got: {history}"
+        );
     }
 
     #[tokio::test]
