@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod db_users;
 mod error;
+mod kanban;
 mod mcp;
 mod notes;
 mod recurring;
@@ -99,6 +100,23 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if config.kanban_ai_worker_token.is_some() {
+        // The stubbed `kanban-ai-worker` MCP identity (docs/kanban.md
+        // "AI-worker identity") needs a `users` row to satisfy the
+        // `notes.owner_id REFERENCES users(id)` FK the one write path it's
+        // allowed (`create_kanban_ticket`) goes through.
+        sqlx::query(
+            "INSERT INTO users (id, email, display_name, created_at) \
+             VALUES (?, ?, ?, datetime('now')) \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(config::KANBAN_AI_WORKER_USER_ID)
+        .bind(Option::<String>::None)
+        .bind("Kanban AI Worker")
+        .execute(&pool)
+        .await?;
+    }
+
     // OIDC discovery talks to the (possibly not-yet-reachable, e.g. in a
     // sandbox or a docker-compose stack that hasn't finished starting
     // Authentik yet) issuer over the network. We do NOT want that to block
@@ -159,6 +177,32 @@ async fn main() -> anyhow::Result<()> {
         .allow_headers(tower_http::cors::AllowHeaders::mirror_request())
         .allow_credentials(true);
 
+    // Load the kanban swimlane/transition graph once at startup. A missing
+    // file falls back to an empty config (no swimlanes/transitions) rather
+    // than failing to boot — the kanban feature is simply inert until the
+    // file is provided, matching the "never panic on absence" house style.
+    let kanban_config = match std::fs::read_to_string(&config.kanban_config_path) {
+        Ok(yaml) => match rust_note_core::kanban::KanbanConfig::parse(&yaml) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    path = %config.kanban_config_path,
+                    "failed to parse kanban config; booting with an empty kanban config"
+                );
+                rust_note_core::kanban::KanbanConfig::default()
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %config.kanban_config_path,
+                "kanban config not found; booting with an empty kanban config"
+            );
+            rust_note_core::kanban::KanbanConfig::default()
+        }
+    };
+
     let state = AppState {
         db: pool,
         notes_repo,
@@ -167,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
         cookie_key,
         note_locks: crate::state::NoteLocks::new(),
         rooms: crate::collab::room::RoomRegistry::new(),
+        kanban_config: Arc::new(kanban_config),
     };
 
     // Kept for the graceful-shutdown flush of live collab rooms below.

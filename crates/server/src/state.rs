@@ -85,6 +85,11 @@ pub struct AppState {
     /// Live collaborative-editing rooms, keyed by note id. Cheap to clone
     /// (an `Arc<DashMap>` inside); see [`RoomRegistry`].
     pub rooms: RoomRegistry,
+    /// The kanban swimlane/transition graph (`config/kanban.yaml`), loaded
+    /// once at startup. Shared immutably; the kanban feature is inert (no
+    /// swimlanes/transitions) when this is the default empty config, e.g. if
+    /// the file was missing at boot.
+    pub kanban_config: Arc<rust_note_core::kanban::KanbanConfig>,
 }
 
 impl AppState {

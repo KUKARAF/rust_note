@@ -226,6 +226,18 @@ async fn put_note(
     }
     let rel_path = note_id_to_path(&note_id);
 
+    // `#aitodo` quick capture, Case A (docs/kanban.md): runs fully BEFORE
+    // this note's own lock/write below — ticket creation takes its own
+    // separate note-id lock, and nothing in this codebase holds two note-id
+    // locks at once (see `state::NoteLocks`).
+    let content =
+        match crate::kanban::aitodo::process_case_a(&state, &note_id, &user_id, &body.content)
+            .await?
+        {
+            Some(rewritten) => rewritten,
+            None => body.content,
+        };
+
     // Hold the per-note-id lock across the whole exists-check -> git
     // commit -> DB-registration sequence so a concurrent DELETE on the
     // same note id can't interleave its DB/git effects with this PUT's
@@ -309,10 +321,16 @@ async fn put_note(
             .map_err(AppError::Internal)?;
     }
 
-    write_note(&state, &user_id, &note_id, &rel_path, &body.content).await
+    write_note(&state, &user_id, &note_id, &rel_path, &content).await
 }
 
-async fn write_note(
+/// Write `content` to `note_id`/`rel_path` (git commit + CRDT-invalidate +
+/// DB touch) and return the refreshed [`NoteMeta`]. Shared by `put_note`/
+/// `create_note` and the kanban REST routes (`crate::kanban::routes`), which
+/// reuse this instead of reinventing commit/ACL plumbing — callers are
+/// responsible for the existence/ACL/lock checks themselves (this function
+/// does only the write).
+pub(crate) async fn write_note(
     state: &AppState,
     user_id: &str,
     note_id: &str,
@@ -373,6 +391,17 @@ pub(crate) async fn create_note(
     }
     let rel_path = note_id_to_path(&note_id);
 
+    // `#aitodo` quick capture, Case A (docs/kanban.md): runs fully BEFORE
+    // this note's own lock below — see `put_note` for why (ticket creation
+    // takes a *different* note id's lock, and nothing in this codebase holds
+    // two note-id locks at once).
+    let content = body.content.unwrap_or_default();
+    let content =
+        match crate::kanban::aitodo::process_case_a(&state, &note_id, &user_id, &content).await? {
+            Some(rewritten) => rewritten,
+            None => content,
+        };
+
     // See put_note: serialize the whole exists-check -> git write -> DB
     // registration sequence per note id against concurrent PUT/DELETE.
     let _note_guard = state.note_locks.lock(&note_id).await;
@@ -397,7 +426,6 @@ pub(crate) async fn create_note(
         .await
         .map_err(AppError::Internal)?;
 
-    let content = body.content.unwrap_or_default();
     write_note(&state, &user_id, &note_id, &rel_path, &content).await
 }
 
@@ -501,6 +529,7 @@ mod tests {
             cookie_key: Key::generate(),
             note_locks: crate::state::NoteLocks::new(),
             rooms: crate::collab::room::RoomRegistry::new(),
+            kanban_config: Arc::new(rust_note_core::kanban::KanbanConfig::default()),
         };
 
         (state, notes_dir, db_dir)

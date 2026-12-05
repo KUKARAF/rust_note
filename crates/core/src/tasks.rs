@@ -151,6 +151,59 @@ fn parse_task_line(raw_line: &str) -> Option<(usize, char, &str)> {
     Some((indent_width, marker, text))
 }
 
+/// Slice out a task's full sub-tree as raw text: starting at `task_line`
+/// (1-based, matching [`Task::line`]), include that line plus every
+/// immediately-following line whose leading-whitespace width is *strictly
+/// greater* than the task line's own indent width (same tab=4 measuring as
+/// [`parse_task_line`] — this also picks up plain indented prose under a
+/// task, not just nested checkbox lines), stopping at the first line at or
+/// below that indent width, or at EOF.
+///
+/// `None` if `task_line` is `0` or out of range, or if that line isn't
+/// itself a checkbox task line (mirrors this module's never-panic,
+/// best-effort style — callers are expected to have gotten `task_line` from
+/// [`parse_tasks`] in the first place).
+pub fn extract_task_block(doc: &str, task_line: usize) -> Option<&str> {
+    let lines: Vec<&str> = doc.split('\n').collect();
+    let idx = task_line.checked_sub(1)?;
+    let raw = *lines.get(idx)?;
+    let (indent_width, _marker, _text) = parse_task_line(raw)?;
+
+    let mut end_idx = idx;
+    for (i, line) in lines.iter().enumerate().skip(idx + 1) {
+        if indent_width_of(line) > indent_width {
+            end_idx = i;
+        } else {
+            break;
+        }
+    }
+
+    let start_byte: usize = lines.get(..idx)?.iter().map(|l| l.len() + 1).sum();
+    let mut len = 0usize;
+    for (i, line) in lines.get(idx..=end_idx)?.iter().enumerate() {
+        len += line.len();
+        if idx + i < end_idx {
+            len += 1; // the '\n' separating this included line from the next.
+        }
+    }
+    doc.get(start_byte..start_byte + len)
+}
+
+/// Leading-whitespace width of a line, tab = 4 columns (same convention as
+/// [`parse_task_line`]'s indent measurement, factored out so
+/// [`extract_task_block`] can apply it to non-task lines too).
+fn indent_width_of(line: &str) -> usize {
+    let mut width = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => width += 1,
+            '\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
 struct Metadata {
     text_clean: String,
     pomodoros: Option<u32>,
@@ -440,5 +493,39 @@ mod tests {
         // "p:person" is not numeric and stays in the text; "p:3" is pomodoros.
         assert_eq!(t.pomodoros, Some(3));
         assert!(t.text_clean.contains("p:person"));
+    }
+
+    #[test]
+    fn extract_task_block_includes_only_more_indented_sub_tree() {
+        let doc = "- [ ] write a poem about kanban #aitodo\n\
+  \tabout rhyme\n\
+  \t- [ ] sub item\n\
+- [ ] sibling task\n";
+        let block = extract_task_block(doc, 1).expect("task line exists");
+        assert!(block.contains("write a poem about kanban #aitodo"));
+        assert!(block.contains("about rhyme"));
+        assert!(block.contains("sub item"));
+        assert!(!block.contains("sibling task"));
+    }
+
+    #[test]
+    fn extract_task_block_single_line_when_nothing_follows_indented() {
+        let doc = "- [ ] a lone task\nnot indented\n";
+        let block = extract_task_block(doc, 1).unwrap();
+        assert_eq!(block, "- [ ] a lone task");
+    }
+
+    #[test]
+    fn extract_task_block_runs_to_eof() {
+        let doc = "- [ ] parent\n  sub one\n  sub two";
+        let block = extract_task_block(doc, 1).unwrap();
+        assert_eq!(block, doc);
+    }
+
+    #[test]
+    fn extract_task_block_none_for_invalid_input() {
+        assert!(extract_task_block("- [ ] x", 0).is_none());
+        assert!(extract_task_block("- [ ] x", 99).is_none());
+        assert!(extract_task_block("not a task\nmore text", 1).is_none());
     }
 }

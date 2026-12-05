@@ -200,6 +200,7 @@
 			<a class="nav-link" href={resolve('/todo')}>Todos</a>
 			<a class="nav-link" href={resolve('/stats')}>Stats</a>
 			<a class="nav-link" href={resolve('/bodyfat')}>Body fat</a>
+			<a class="nav-link" href={resolve('/kanban')}>Kanban</a>
 
 			<div class="app-nav-spacer"></div>
 

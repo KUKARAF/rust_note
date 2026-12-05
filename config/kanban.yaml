@@ -1,0 +1,39 @@
+swimlanes:
+  - id: inbox
+    name: Inbox
+    description: >
+      Raw capture. {{title}} hasn't been scoped yet — read any linked notes
+      before touching anything.
+  - id: planning
+    name: Planning
+    description: >
+      Figure out what repo(s) this touches ({{repo}}) and what extra info is
+      needed before starting. Move to blocked if you need something from a
+      human; move back here once unblocked.
+  - id: doing
+    name: Doing
+    description: >
+      Actively working. Append short status lines as you go — one or two
+      sentences, no essays.
+  - id: blocked
+    name: Blocked
+    description: >
+      Stalled on {{blocked_reason}}. Only a human can move this out of blocked.
+  - id: review
+    name: Review
+    description: Work is done; a human is checking it.
+  - id: done
+    name: Done
+    description: Closed out.
+
+transitions:
+  - { from: inbox,    to: planning, editable_by: [human, ai] }
+  - { from: planning, to: blocked,  editable_by: [human, ai] }
+  - { from: blocked,  to: planning, editable_by: [human] }
+  - { from: planning, to: doing,    editable_by: [human, ai] }
+  - { from: doing,    to: blocked,  editable_by: [human, ai] }
+  - { from: blocked,  to: doing,    editable_by: [human] }
+  - { from: doing,    to: review,   editable_by: [human, ai] }
+  - { from: review,   to: doing,    editable_by: [human] }
+  - { from: review,   to: planning, editable_by: [human] }
+  - { from: review,   to: done,     editable_by: [human] }

@@ -28,6 +28,9 @@ pub struct AuthUser(pub String);
 pub struct McpAuth {
     dev_mode: bool,
     db: sqlx::SqlitePool,
+    /// Bearer token for the stubbed `kanban-ai-worker` identity (see
+    /// `docs/kanban.md`); `None` disables it entirely.
+    kanban_ai_worker_token: Option<String>,
     /// The RFC 9728 `resource` value (purely an identifier now - nothing
     /// validates a token `aud` against it, since there's no JWT).
     resource_uri: String,
@@ -48,6 +51,7 @@ impl McpAuth {
         Arc::new(Self {
             dev_mode: config.dev_mode,
             db,
+            kanban_ai_worker_token: config.kanban_ai_worker_token.clone(),
             resource_uri: config.mcp_resource_uri.clone(),
             base_url: config.base_url.trim_end_matches('/').to_string(),
             prm_url,
@@ -93,6 +97,19 @@ impl McpAuth {
         let Some(token) = bearer_from_headers(req.headers()) else {
             return self.challenge();
         };
+        // Stubbed AI-worker identity (docs/kanban.md "AI-worker identity"):
+        // checked before the real OAuth-token DB lookup, exactly like the
+        // dev-mode bypass above. Only active when an expected token is
+        // configured; constant-mismatch-free equality isn't needed here (this
+        // is a deliberately narrow stub, not a general credential system).
+        if let Some(expected) = &self.kanban_ai_worker_token {
+            if !expected.is_empty() && &token == expected {
+                req.extensions_mut().insert(AuthUser(
+                    crate::config::KANBAN_AI_WORKER_USER_ID.to_string(),
+                ));
+                return next.run(req).await;
+            }
+        }
         match store::resolve_access_token(&self.db, &token).await {
             Ok(Some(user_id)) => {
                 req.extensions_mut().insert(AuthUser(user_id));

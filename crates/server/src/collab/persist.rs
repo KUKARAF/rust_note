@@ -120,6 +120,13 @@ pub async fn flush_room(room: &Arc<Room>, state: &AppState) -> anyhow::Result<()
     // the (spawned, non-blocking) inline-edit orchestration. Must not block
     // this flush — `maybe_spawn` only scans + spawns.
     crate::ai_command::maybe_spawn(room, state, &text);
+    // `#aitodo` Case B (docs/kanban.md): a bare (non-checkbox-line) marker
+    // means "extract todo items from this whole note" — an actual LLM call,
+    // so (like `#AI!` above) it only fires on this collab-flush path, not on
+    // the plain REST `write_note`. Case A (the checkbox-line form) is cheap
+    // and synchronous, so it's handled separately in `notes::routes` on both
+    // paths instead of here.
+    crate::kanban::aitodo::maybe_spawn(room, state, &text);
     // Full CRDT state, captured alongside the text so a later reap can rebuild
     // the room with the same CRDT identity (see `Room::snapshot_state`).
     let crdt = room.snapshot_state();

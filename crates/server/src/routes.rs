@@ -13,6 +13,7 @@ use tower_http::timeout::TimeoutLayer;
 
 use crate::auth;
 use crate::collab;
+use crate::kanban;
 use crate::notes;
 use crate::recurring;
 use crate::settings;
@@ -55,6 +56,7 @@ pub fn build(state: AppState) -> Router {
         .route("/api/version", get(version))
         .merge(auth::oidc::router())
         .merge(notes::routes::router())
+        .merge(kanban::routes::router())
         .merge(todos::routes::router())
         .merge(todos::query::router())
         .merge(settings::routes::router())
@@ -157,6 +159,7 @@ mod tests {
             cookie_key: Key::generate(),
             note_locks: crate::state::NoteLocks::new(),
             rooms: crate::collab::room::RoomRegistry::new(),
+            kanban_config: Arc::new(rust_note_core::kanban::KanbanConfig::default()),
         };
         (state, notes_dir, db_dir)
     }

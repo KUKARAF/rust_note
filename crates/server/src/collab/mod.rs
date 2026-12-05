@@ -65,6 +65,7 @@ pub mod test_support {
             cookie_key: Key::generate(),
             note_locks: NoteLocks::new(),
             rooms: crate::collab::room::RoomRegistry::new(),
+            kanban_config: Arc::new(rust_note_core::kanban::KanbanConfig::default()),
         };
 
         (state, notes_dir, db_dir)

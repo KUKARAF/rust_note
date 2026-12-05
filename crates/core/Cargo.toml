@@ -14,9 +14,19 @@ path = "src/lib.rs"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+anyhow = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+# Kanban ticket frontmatter (`kanban_updated_at`, `kanban_stage_history`) uses
+# `OffsetDateTime` for RFC3339 timestamps, same as the removed `leads.rs`
+# precedent. `serde-well-known` unions in `serde` + `parsing` + `formatting`.
+time = { workspace = true, features = ["serde-well-known"] }
+# First-ever use of YAML in this codebase (see crates/core/src/kanban.rs doc
+# comment): `config/kanban.yaml` configures the *app* (swimlanes/transitions),
+# not a note, so it deliberately does NOT go through the flat-frontmatter
+# parser in `frontmatter.rs` (intentionally incapable of nested YAML/lists).
+serde_yaml = "0.9"
 
 # Phase 2 (CRDT sync). `yrs` bundles the sync + awareness protocol at
 # `yrs::sync`; no separate protocol crate. Not yet used in core code.

@@ -65,10 +65,28 @@ pub struct Config {
     /// override with `RUSTNOTE_MCP_RESOURCE_URI` if the deployment reaches the
     /// MCP endpoint under a different public URL than `base_url`.
     pub mcp_resource_uri: String,
+    /// Filesystem path to the kanban swimlane/transition config
+    /// (`RUSTNOTE_KANBAN_CONFIG_PATH`). Loaded once at startup (see
+    /// `main.rs`); a missing file is not fatal — the kanban feature just
+    /// boots inert (no swimlanes/transitions).
+    pub kanban_config_path: String,
+    /// Bearer token for the stubbed `kanban-ai-worker` MCP identity
+    /// (`RUSTNOTE_KANBAN_AI_WORKER_TOKEN`). `None` (unset/empty) disables
+    /// this identity entirely — see `docs/kanban.md`'s "AI-worker identity"
+    /// section and [`crate::mcp::auth::McpAuth::require`].
+    pub kanban_ai_worker_token: Option<String>,
 }
 
 /// User id used for every request when [`Config::dev_mode`] is enabled.
 pub const DEV_MODE_USER_ID: &str = "admin";
+
+/// Reserved user id for the stubbed kanban AI-worker MCP identity (see
+/// `docs/kanban.md`'s "AI-worker identity" section). Injected by
+/// [`crate::mcp::auth::McpAuth::require`] when the caller's bearer token
+/// matches [`Config::kanban_ai_worker_token`]. This identity gets a narrow,
+/// kanban-tool-only carve-out — see the kanban MCP tool handlers, which check
+/// for this id explicitly before allowing a write.
+pub const KANBAN_AI_WORKER_USER_ID: &str = "kanban-ai-worker";
 
 /// The committed, INSECURE default cookie signing key baked into
 /// [`Config::from_env`] so local dev works with zero setup. It satisfies the
@@ -174,6 +192,11 @@ impl Config {
                 .ok()
                 .filter(|s| !s.is_empty()),
             mcp_resource_uri,
+            kanban_config_path: std::env::var("RUSTNOTE_KANBAN_CONFIG_PATH")
+                .unwrap_or_else(|_| "./config/kanban.yaml".to_string()),
+            kanban_ai_worker_token: std::env::var("RUSTNOTE_KANBAN_AI_WORKER_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 

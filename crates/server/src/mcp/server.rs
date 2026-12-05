@@ -20,15 +20,18 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
+use rust_note_core::frontmatter::Frontmatter;
+use rust_note_core::kanban::KanbanTicket;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::auth::AuthUser;
 use crate::auth::session::RequireAuth;
 use crate::collab::write::edit_note_through_room;
+use crate::config::KANBAN_AI_WORKER_USER_ID;
 use crate::error::{AppError, AppResult};
 use crate::notes::acl;
-use crate::notes::fs_store::{is_valid_note_id, note_id_to_path};
+use crate::notes::fs_store::{is_valid_note_id, note_id_to_path, path_to_note_id, slugify_note_id};
 use crate::state::AppState;
 
 /// One MCP server instance. A fresh one is built per session by the service
@@ -294,6 +297,59 @@ fn mark_recurring_description(todos: Vec<crate::recurring::RecurringTodo>) -> St
     } else {
         format!("{} Options: {}", MARK_RECURRING_DESC, labels.join(", "))
     }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ListKanbanTicketsArgs {
+    /// Restrict to tickets currently in this stage (e.g. "inbox", "planning",
+    /// "doing", "blocked", "review", "done" — the exact set is config-defined,
+    /// see any returned ticket's `stage` field). Omit to list every stage.
+    #[serde(default)]
+    stage: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReadKanbanTicketArgs {
+    /// The ticket's note id, e.g. `kanban/fix-login-bug` (from
+    /// `list_kanban_tickets`, or any note id that already carries
+    /// `kanban_stage` frontmatter).
+    note_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct MoveKanbanTicketArgs {
+    /// The ticket's note id.
+    note_id: String,
+    /// The stage to move it to. Must be a legal next stage for your actor —
+    /// see `read_kanban_ticket`'s `legal_next_stages`, or the error message
+    /// if this is rejected.
+    to_stage: String,
+    /// Optional short note explaining the move, appended to the ticket body
+    /// alongside the automatic "moved to <stage>" line.
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AppendKanbanStatusArgs {
+    /// The ticket's note id.
+    note_id: String,
+    /// One or two sentences describing progress. No essays — this is a
+    /// running log, not a report.
+    text: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateKanbanTicketArgs {
+    /// Short title; slugified into the new note's id under `kanban/`.
+    title: String,
+    /// Freeform markdown body: the inbox dump, and/or `[[wikilinks]]` to
+    /// related notes.
+    #[serde(default)]
+    body: String,
+    /// Which repo/project this concerns, if applicable.
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 #[tool_router]
@@ -667,6 +723,297 @@ impl McpServer {
             Err(e) => Ok(app_error_to_tool(e)),
         }
     }
+
+    // ---- kanban board -------------------------------------------------
+
+    /// ACL for a kanban-tool write (`move_kanban_ticket`/
+    /// `append_kanban_status`). The stubbed AI-worker identity
+    /// (`docs/kanban.md` "AI-worker identity") has no ownership/ACL rows at
+    /// all, by design — it gets a narrow carve-out instead: it may touch
+    /// `note_id` only if that note ALREADY carries `kanban_stage`
+    /// frontmatter (i.e. is already a ticket). Every other caller goes
+    /// through the normal per-user ACL [`Self::authorize_write`] check, same
+    /// as `append_to_note`/`toggle_todo`.
+    async fn authorize_kanban_mutation(&self, user: &str, note_id: &str) -> AppResult<()> {
+        if user == KANBAN_AI_WORKER_USER_ID {
+            crate::kanban::load_ticket(&self.state, note_id).await?;
+            Ok(())
+        } else {
+            self.authorize_write(user, note_id).await
+        }
+    }
+
+    #[tool(
+        description = "List kanban board tickets (the LLM-orchestration board: inbox -> \
+                       planning -> doing -> blocked/review -> done), optionally filtered to one \
+                       `stage`. Use this to find actionable work: `stage: \"planning\"` or \
+                       `stage: \"doing\"` surfaces what you should pick up or continue. Each \
+                       result has id, title, stage, repo, urgent, blocked_reason, updated_at. \
+                       Follow up with `read_kanban_ticket` for full detail on one."
+    )]
+    async fn list_kanban_tickets(
+        &self,
+        Parameters(args): Parameters<ListKanbanTicketsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = require_user(&ctx)?;
+        let ai_worker = user == KANBAN_AI_WORKER_USER_ID;
+
+        let paths = match self.state.notes_repo.list_notes() {
+            Ok(p) => p,
+            Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
+        };
+
+        let mut tickets = Vec::new();
+        for rel_path in paths {
+            let note_id = path_to_note_id(&rel_path);
+            if !is_valid_note_id(&note_id) {
+                continue;
+            }
+            // Normal callers only see tickets they can read, same as
+            // `list_notes`; the AI-worker identity has no ACL rows at all,
+            // so it sees every ticket on the board (read access to arbitrary
+            // notes is an explicit, deliberate carve-out — see
+            // `docs/kanban.md`).
+            if !ai_worker {
+                if let Err(e) = acl::adopt_if_orphaned(&self.state.db, &note_id, &user).await {
+                    return Ok(app_error_to_tool(AppError::Internal(e)));
+                }
+                match acl::can_read(&self.state.db, &note_id, &user).await {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
+                }
+            }
+
+            let content = match self.state.notes_repo.read_file(&rel_path) {
+                Ok(Some(c)) => c,
+                Ok(None) => continue,
+                Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
+            };
+            let fm = Frontmatter::parse(&content);
+            let Some(ticket) = KanbanTicket::from_frontmatter(&note_id, &fm) else {
+                continue;
+            };
+            if args.stage.as_deref().is_some_and(|s| s != ticket.stage) {
+                continue;
+            }
+            tickets.push(crate::kanban::build_ticket_wire(
+                &ticket,
+                &content,
+                &self.state.kanban_config,
+            ));
+        }
+        json_ok(&tickets)
+    }
+
+    #[tool(
+        description = "Read one kanban ticket's full detail: all fields, the markdown body (the \
+                       inbox dump, status log, and any [[wikilinks]] to related notes — walk \
+                       those with read_note/search_notes if you need more context), the current \
+                       stage's rendered instructions (what you're expected to do right now), and \
+                       `legal_next_stages` (the stages YOU may legally move this ticket to next, \
+                       per the transition graph). Call this before acting on a ticket from \
+                       list_kanban_tickets."
+    )]
+    async fn read_kanban_ticket(
+        &self,
+        Parameters(args): Parameters<ReadKanbanTicketArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = require_user(&ctx)?;
+        let ai_worker = user == KANBAN_AI_WORKER_USER_ID;
+
+        if !ai_worker {
+            if !is_valid_note_id(&args.note_id) {
+                return Ok(app_error_to_tool(AppError::BadRequest(
+                    "invalid note id".to_string(),
+                )));
+            }
+            if let Err(e) = acl::adopt_if_orphaned(&self.state.db, &args.note_id, &user).await {
+                return Ok(app_error_to_tool(AppError::Internal(e)));
+            }
+            match acl::can_read(&self.state.db, &args.note_id, &user).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(app_error_to_tool(AppError::Forbidden)),
+                Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
+            }
+        }
+
+        let (ticket, content, fm) =
+            match crate::kanban::load_ticket(&self.state, &args.note_id).await {
+                Ok(v) => v,
+                Err(e) => return Ok(app_error_to_tool(e)),
+            };
+        let actor = crate::kanban::actor_for(&user);
+        let legal_next_stages = self
+            .state
+            .kanban_config
+            .legal_next_stages(&ticket.stage, actor);
+        let wire = crate::kanban::build_ticket_wire(&ticket, &content, &self.state.kanban_config);
+        json_ok(&json!({
+            "ticket": wire,
+            "body": fm.body,
+            "legal_next_stages": legal_next_stages,
+        }))
+    }
+
+    #[tool(
+        description = "Move a kanban ticket to a new stage. Validated against the board's \
+                       transition graph for YOUR actor (human vs. the AI-worker identity) — an \
+                       illegal move is rejected with an error naming the stages you may legally \
+                       move to instead (see also read_kanban_ticket's legal_next_stages). \
+                       Typical AI flow: planning -> doing when you start, doing -> blocked if \
+                       you get stuck (only a human can move it back out of blocked), doing -> \
+                       review when finished. You can NEVER move a ticket to \"done\" yourself — \
+                       review -> done is human-only, since review means a human is checking your \
+                       work. This also bumps kanban_updated_at/kanban_last_actor and appends a \
+                       short dated line to the ticket body; optionally pass `note` to say why."
+    )]
+    async fn move_kanban_ticket(
+        &self,
+        Parameters(args): Parameters<MoveKanbanTicketArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = require_user(&ctx)?;
+        if let Err(e) = self.authorize_kanban_mutation(&user, &args.note_id).await {
+            return Ok(app_error_to_tool(e));
+        }
+        let (ticket, _content, _fm) =
+            match crate::kanban::load_ticket(&self.state, &args.note_id).await {
+                Ok(v) => v,
+                Err(e) => return Ok(app_error_to_tool(e)),
+            };
+        let actor = crate::kanban::actor_for(&user);
+        if !self
+            .state
+            .kanban_config
+            .can_transition(&ticket.stage, &args.to_stage, actor)
+        {
+            let legal = self
+                .state
+                .kanban_config
+                .legal_next_stages(&ticket.stage, actor);
+            let message = if legal.is_empty() {
+                format!(
+                    "cannot move '{}' from '{}' to '{}': no stage is a legal next move for you \
+                     from here",
+                    args.note_id, ticket.stage, args.to_stage
+                )
+            } else {
+                format!(
+                    "cannot move '{}' from '{}' to '{}': legal next stages for you are [{}]",
+                    args.note_id,
+                    ticket.stage,
+                    args.to_stage,
+                    legal.join(", ")
+                )
+            };
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+        }
+
+        let actor_str = crate::kanban::actor_str(actor);
+        let to_stage = args.to_stage.clone();
+        let note = args.note.clone();
+        let applied = edit_note_through_room(&self.state, &args.note_id, &user, move |old| {
+            let mut fm = Frontmatter::parse(old);
+            KanbanTicket::from_frontmatter("_", &fm)?;
+            crate::kanban::apply_move(&mut fm, &to_stage, actor_str, note.as_deref());
+            Some(fm.render())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        if applied {
+            json_ok(&json!({ "id": args.note_id, "stage": args.to_stage }))
+        } else {
+            Ok(CallToolResult::error(vec![ContentBlock::text(
+                "ticket not found or is no longer a kanban ticket",
+            )]))
+        }
+    }
+
+    #[tool(
+        description = "Append one short status line to a kanban ticket's body (does not change \
+                       its stage) and bump kanban_updated_at/kanban_last_actor. Use this while a \
+                       ticket is in \"doing\" to leave a running log of progress — one or two \
+                       sentences, not an essay. For a stage change use move_kanban_ticket instead \
+                       (which also appends a line automatically)."
+    )]
+    async fn append_kanban_status(
+        &self,
+        Parameters(args): Parameters<AppendKanbanStatusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = require_user(&ctx)?;
+        if let Err(e) = self.authorize_kanban_mutation(&user, &args.note_id).await {
+            return Ok(app_error_to_tool(e));
+        }
+        let actor_str = crate::kanban::actor_str(crate::kanban::actor_for(&user));
+        let text = args.text.clone();
+        let applied = edit_note_through_room(&self.state, &args.note_id, &user, move |old| {
+            let mut fm = Frontmatter::parse(old);
+            KanbanTicket::from_frontmatter("_", &fm)?;
+            let now = crate::kanban::now_rfc3339();
+            crate::kanban::append_status_line(&mut fm, text.trim(), actor_str, &now);
+            Some(fm.render())
+        })
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+
+        if applied {
+            json_ok(&json!({ "id": args.note_id, "appended": true }))
+        } else {
+            Ok(CallToolResult::error(vec![ContentBlock::text(
+                "ticket not found or is no longer a kanban ticket",
+            )]))
+        }
+    }
+
+    #[tool(
+        description = "Create a brand-new kanban ticket in the \"inbox\" stage (the start of the \
+                       board: inbox -> planning -> doing -> blocked/review -> done). Use this to \
+                       file a new idea/bug/task for later triage, by either a human or the \
+                       AI-worker identity (the one tool this identity may call with no prior \
+                       ticket to point at). Returns the new ticket's note id; follow up with \
+                       move_kanban_ticket once it's ready to leave inbox."
+    )]
+    async fn create_kanban_ticket(
+        &self,
+        Parameters(args): Parameters<CreateKanbanTicketArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = require_user(&ctx)?;
+        let actor_str = crate::kanban::actor_str(crate::kanban::actor_for(&user));
+
+        let slug = slugify_note_id(&args.title);
+        if slug.is_empty() {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "title must contain at least one alphanumeric character",
+            )]));
+        }
+        let note_id = format!("{}{}", crate::kanban::KANBAN_NOTE_PREFIX, slug);
+        let content = crate::kanban::new_ticket_content(
+            &args.title,
+            &args.body,
+            args.repo.as_deref(),
+            actor_str,
+        );
+        let body = crate::notes::routes::CreateNoteRequest {
+            id_or_title: note_id,
+            content: Some(content),
+        };
+        match crate::notes::routes::create_note(
+            State(self.state.clone()),
+            RequireAuth(user),
+            WithRejection(Json(body), PhantomData),
+        )
+        .await
+        {
+            Ok(Json(meta)) => json_ok(&json!({ "note_id": meta.id })),
+            Err(e) => Ok(app_error_to_tool(e)),
+        }
+    }
 }
 
 #[tool_handler]
@@ -807,6 +1154,7 @@ mod tests {
             cookie_key: Key::generate(),
             note_locks: crate::state::NoteLocks::new(),
             rooms: crate::collab::room::RoomRegistry::new(),
+            kanban_config: Arc::new(rust_note_core::kanban::KanbanConfig::default()),
         };
         (McpServer::new(state), notes_dir, db_dir)
     }
