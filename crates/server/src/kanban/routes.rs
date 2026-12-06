@@ -21,7 +21,7 @@ use super::{build_ticket_wire, new_ticket_content, now_rfc3339, TicketWire, KANB
 use crate::auth::session::RequireAuth;
 use crate::error::{AppError, AppResult};
 use crate::notes::acl;
-use crate::notes::fs_store::{is_valid_note_id, note_id_to_path, path_to_note_id, slugify_note_id};
+use crate::notes::fs_store::{is_valid_note_id, note_id_to_path, slugify_note_id};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -64,36 +64,29 @@ async fn get_board(
         })
         .collect();
 
-    let paths = state.notes_repo.list_notes().map_err(AppError::Internal)?;
+    // Candidates come from `kanban_ticket_cache`, not a walk of every note in
+    // the vault — see `crate::kanban::cache`'s module doc. ACL still isn't
+    // cached, so each candidate (now just the actual tickets, not ~800
+    // unrelated notes) still gets the same lazy-adopt + can_read gate the
+    // note list/old pipeline board used.
+    let cached = super::cache::candidates(&state.db, None)
+        .await
+        .map_err(AppError::Internal)?;
     let mut tickets = Vec::new();
-    for rel_path in paths {
-        let note_id = path_to_note_id(&rel_path);
-        if !is_valid_note_id(&note_id) {
-            continue;
-        }
-        // Same lazy-adopt + ACL gate as the note list/pipeline board, so
-        // externally-promoted tickets show up and other users' notes are
-        // filtered out.
-        acl::adopt_if_orphaned(&state.db, &note_id, &user_id)
+    for row in cached {
+        acl::adopt_if_orphaned(&state.db, &row.note_id, &user_id)
             .await
             .map_err(AppError::Internal)?;
-        if !acl::can_read(&state.db, &note_id, &user_id)
+        if !acl::can_read(&state.db, &row.note_id, &user_id)
             .await
             .map_err(AppError::Internal)?
         {
             continue;
         }
-
-        let content = state
-            .notes_repo
-            .read_file(&rel_path)
-            .map_err(AppError::Internal)?
-            .unwrap_or_default();
-        let fm = Frontmatter::parse(&content);
-        let Some(ticket) = KanbanTicket::from_frontmatter(&note_id, &fm) else {
-            continue;
-        };
-        tickets.push(build_ticket_wire(&ticket, &content, &state.kanban_config));
+        tickets.push(super::build_ticket_wire_from_cache(
+            &row,
+            &state.kanban_config,
+        ));
     }
 
     Ok(Json(BoardResponse { swimlanes, tickets }))

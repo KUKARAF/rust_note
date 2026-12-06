@@ -6,7 +6,9 @@
 //! for the full data contract this module implements.
 
 pub mod aitodo;
+pub mod cache;
 pub mod routes;
+pub mod scheduler;
 
 use rust_note_core::frontmatter::Frontmatter;
 use rust_note_core::kanban::{Actor, KanbanConfig, KanbanTicket};
@@ -96,6 +98,56 @@ pub fn build_ticket_wire(
         last_actor: ticket.last_actor.clone(),
         updated_at: ticket.updated_at,
         stage_description: ticket.render_stage_description(config).unwrap_or_default(),
+    }
+}
+
+/// Build the wire representation of a cached ticket row — the fast path
+/// used by `get_board`/`list_kanban_tickets`, which don't read the note body
+/// off disk at all (see `cache`'s module doc: the cache already carries a
+/// display-resolved title). Renders the stage description the same way
+/// [`build_ticket_wire`] does, just against the cache's fields instead of a
+/// freshly parsed [`KanbanTicket`].
+pub fn build_ticket_wire_from_cache(
+    cached: &cache::CachedTicket,
+    config: &KanbanConfig,
+) -> TicketWire {
+    use std::collections::HashMap;
+
+    let urgent_str = cached.urgent.to_string();
+    let trigger_str = cached.trigger_on_quota.to_string();
+    let stage_description = config
+        .swimlane(&cached.stage)
+        .map(|lane| {
+            let mut vars: HashMap<&str, &str> = HashMap::new();
+            vars.insert("id", &cached.note_id);
+            vars.insert("stage", &cached.stage);
+            vars.insert("title", &cached.title);
+            vars.insert("urgent", &urgent_str);
+            vars.insert("trigger_on_quota", &trigger_str);
+            if let Some(repo) = &cached.repo {
+                vars.insert("repo", repo);
+            }
+            if let Some(reason) = &cached.blocked_reason {
+                vars.insert("blocked_reason", reason);
+            }
+            rust_note_core::kanban::render_description(&lane.description, &vars)
+        })
+        .unwrap_or_default();
+
+    TicketWire {
+        id: cached.note_id.clone(),
+        title: cached.title.clone(),
+        stage: cached.stage.clone(),
+        repo: cached.repo.clone(),
+        blocked_reason: cached.blocked_reason.clone(),
+        urgent: cached.urgent,
+        trigger_on_quota: cached.trigger_on_quota,
+        last_actor: cached.last_actor.clone(),
+        updated_at: cached
+            .updated_at
+            .as_deref()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok()),
+        stage_description,
     }
 }
 

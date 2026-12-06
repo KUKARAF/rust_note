@@ -31,7 +31,7 @@ use crate::collab::write::edit_note_through_room;
 use crate::config::KANBAN_AI_WORKER_USER_ID;
 use crate::error::{AppError, AppResult};
 use crate::notes::acl;
-use crate::notes::fs_store::{is_valid_note_id, note_id_to_path, path_to_note_id, slugify_note_id};
+use crate::notes::fs_store::{is_valid_note_id, note_id_to_path, slugify_note_id};
 use crate::state::AppState;
 
 /// One MCP server instance. A fresh one is built per session by the service
@@ -759,48 +759,33 @@ impl McpServer {
         let user = require_user(&ctx)?;
         let ai_worker = user == KANBAN_AI_WORKER_USER_ID;
 
-        let paths = match self.state.notes_repo.list_notes() {
-            Ok(p) => p,
-            Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
-        };
+        // Candidates come from `kanban_ticket_cache`, not a walk of every
+        // note in the vault — see `crate::kanban::cache`'s module doc.
+        let cached =
+            match crate::kanban::cache::candidates(&self.state.db, args.stage.as_deref()).await {
+                Ok(c) => c,
+                Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
+            };
 
         let mut tickets = Vec::new();
-        for rel_path in paths {
-            let note_id = path_to_note_id(&rel_path);
-            if !is_valid_note_id(&note_id) {
-                continue;
-            }
+        for row in cached {
             // Normal callers only see tickets they can read, same as
             // `list_notes`; the AI-worker identity has no ACL rows at all,
             // so it sees every ticket on the board (read access to arbitrary
             // notes is an explicit, deliberate carve-out — see
             // `docs/kanban.md`).
             if !ai_worker {
-                if let Err(e) = acl::adopt_if_orphaned(&self.state.db, &note_id, &user).await {
+                if let Err(e) = acl::adopt_if_orphaned(&self.state.db, &row.note_id, &user).await {
                     return Ok(app_error_to_tool(AppError::Internal(e)));
                 }
-                match acl::can_read(&self.state.db, &note_id, &user).await {
+                match acl::can_read(&self.state.db, &row.note_id, &user).await {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
                 }
             }
-
-            let content = match self.state.notes_repo.read_file(&rel_path) {
-                Ok(Some(c)) => c,
-                Ok(None) => continue,
-                Err(e) => return Ok(app_error_to_tool(AppError::Internal(e))),
-            };
-            let fm = Frontmatter::parse(&content);
-            let Some(ticket) = KanbanTicket::from_frontmatter(&note_id, &fm) else {
-                continue;
-            };
-            if args.stage.as_deref().is_some_and(|s| s != ticket.stage) {
-                continue;
-            }
-            tickets.push(crate::kanban::build_ticket_wire(
-                &ticket,
-                &content,
+            tickets.push(crate::kanban::build_ticket_wire_from_cache(
+                &row,
                 &self.state.kanban_config,
             ));
         }

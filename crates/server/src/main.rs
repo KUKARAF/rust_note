@@ -217,6 +217,16 @@ async fn main() -> anyhow::Result<()> {
     // Kept for the graceful-shutdown flush of live collab rooms below.
     let shutdown_state = state.clone();
 
+    // Populate `kanban_ticket_cache` before serving any request (a fresh
+    // deploy/migration would otherwise have an empty board until the first
+    // daily rebuild), then keep it fresh with a once-a-day full rebuild —
+    // see `kanban::cache`'s module doc for why this exists and
+    // `kanban::scheduler` for the incremental-vs-daily split.
+    if let Err(err) = kanban::cache::rebuild_full(&state).await {
+        tracing::error!(error = %err, "kanban cache initial rebuild failed; board may be empty until the next daily rebuild");
+    }
+    kanban::scheduler::spawn_daily_rebuild(state.clone());
+
     let app = routes::build(state).layer(session_layer).layer(cors);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;

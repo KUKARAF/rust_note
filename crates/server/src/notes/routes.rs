@@ -361,6 +361,14 @@ pub(crate) async fn write_note(
         .await
         .map_err(AppError::Internal)?;
 
+    // Keep `kanban_ticket_cache` current: this note may have just become (or
+    // stopped being) a kanban ticket, regardless of which route wrote it —
+    // see `crate::kanban::cache`'s module doc for why this lives here rather
+    // than only in the kanban-specific routes.
+    if let Err(err) = crate::kanban::cache::sync_note(&state.db, note_id, content).await {
+        tracing::error!(error = %err, note_id, "kanban cache sync-on-write failed");
+    }
+
     let meta = build_meta(state, note_id, content)
         .await
         .map_err(AppError::Internal)?;
@@ -485,6 +493,10 @@ async fn delete_note(
     acl::deregister_note(&state.db, &note_id)
         .await
         .map_err(AppError::Internal)?;
+
+    if let Err(err) = crate::kanban::cache::remove_note(&state.db, &note_id).await {
+        tracing::error!(error = %err, %note_id, "kanban cache remove-on-delete failed");
+    }
 
     Ok(())
 }

@@ -157,6 +157,42 @@ deferred. The stub:
   human leave the same kind of note the LLM leaves). Takes `id` in the
   body, not the path — see the wire-format note below for why.
 
+## `kanban_ticket_cache` — why board reads don't walk the vault
+
+A ticket can be any note anywhere, so naively finding "which notes are
+tickets" means walking and frontmatter-parsing every note in the vault —
+fine on a handful of notes, slow (and, on a large real vault, enough to
+look like the ticket "vanished" if a request gets lost on a bad request/
+reverse-proxy interaction) once there are hundreds.
+
+`kanban_ticket_cache` (sqlite, migration `0006_kanban_cache.sql`) is a
+derived index: one row per note that currently has `kanban_stage`
+frontmatter, with its display-resolved title and other fields already
+baked in (no note-body read needed at request time). `GET /api/kanban/
+board` and the MCP `list_kanban_tickets` tool both query this table for
+candidates, then still run the existing ACL check (`adopt_if_orphaned` +
+`can_read`) per *candidate* — ACL is deliberately not cached, since
+ownership/grants can change independent of file content — but that's now
+over the handful of actual tickets, not every note in the vault.
+
+Kept current three ways:
+- **Incrementally, on every write**: `crate::notes::routes::write_note` —
+  the single chokepoint every note write already funnels through (PUT,
+  POST create, kanban REST routes, `#aitodo` capture) — calls
+  `kanban::cache::sync_note` after a successful write. This is what makes
+  a *plain* note edit that adds/removes `kanban_stage` frontmatter
+  promote/demote the ticket correctly, not just the kanban-specific
+  routes. `delete_note` calls `kanban::cache::remove_note` symmetrically.
+- **Once at boot**: `kanban::cache::rebuild_full` runs before the server
+  starts accepting requests, so a fresh deploy/migration isn't stuck with
+  an empty board until the first daily run.
+- **Once a day (03:00 UTC)**: `kanban::scheduler::spawn_daily_rebuild` —
+  a full rebuild as a drift safety net for anything the incremental hooks
+  can't see (a git pull, Syncthing, a bug). This is the first scheduled/
+  cron-style background job in this codebase; deliberately a plain
+  sleep-until-next-run loop rather than pulling in a cron crate for one
+  job.
+
 ## Quick capture: `#aitodo`
 
 Supersedes the earlier `#kanban <text>` marker design (dropped — not
