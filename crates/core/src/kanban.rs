@@ -133,6 +133,41 @@ pub fn render_description(template: &str, vars: &HashMap<&str, &str>) -> String 
     out
 }
 
+/// A ticket's scheduling priority (`kanban_priority`), orthogonal to the
+/// `urgent` force-trigger flag. Serialized/deserialized lowercase
+/// (`"low"` / `"medium"` / `"high"`); missing/invalid frontmatter values
+/// degrade to [`Self::Medium`] via [`Self::parse`], never error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl Priority {
+    /// The lowercase string stored in `kanban_priority` / rendered for the
+    /// `{{priority}}` template var.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Case-insensitive, trimmed parse; anything unrecognized (including
+    /// empty input) is [`Self::Medium`].
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            _ => Self::Medium,
+        }
+    }
+}
+
 /// One entry in a ticket's append-only `kanban_stage_history`: the stage
 /// moved *to*, who moved it, and when. Stored on-disk as
 /// `"<stage>@<actor>@<rfc3339>"` inside the comma-list `kanban_stage_history`
@@ -153,6 +188,9 @@ pub struct KanbanTicket {
     pub repo: Option<String>,
     pub blocked_reason: Option<String>,
     pub urgent: bool,
+    /// `kanban_priority` — orthogonal to `urgent`; defaults to
+    /// [`Priority::Medium`] when missing/invalid.
+    pub priority: Priority,
     pub trigger_on_quota: bool,
     pub last_actor: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -181,6 +219,10 @@ impl KanbanTicket {
             repo: opt_string(fm, "kanban_repo"),
             blocked_reason: opt_string(fm, "kanban_blocked_reason"),
             urgent: parse_bool(fm.get("kanban_urgent")),
+            priority: fm
+                .get("kanban_priority")
+                .map(Priority::parse)
+                .unwrap_or_default(),
             trigger_on_quota: parse_bool(fm.get("kanban_trigger_on_quota")),
             last_actor: opt_string(fm, "kanban_last_actor"),
             updated_at: fm.get("kanban_updated_at").and_then(parse_rfc3339),
@@ -193,8 +235,8 @@ impl KanbanTicket {
 
     /// Render this ticket's current swimlane's `description` template against
     /// its own fields (`title`, `repo`, `blocked_reason`, `stage`, `id`,
-    /// `urgent`, `trigger_on_quota`), per `docs/kanban.md`. `None` if
-    /// `config` has no swimlane matching [`Self::stage`].
+    /// `urgent`, `priority`, `trigger_on_quota`), per `docs/kanban.md`. `None`
+    /// if `config` has no swimlane matching [`Self::stage`].
     pub fn render_stage_description(&self, config: &KanbanConfig) -> Option<String> {
         let swimlane = config.swimlane(&self.stage)?;
         let urgent = self.urgent.to_string();
@@ -203,6 +245,7 @@ impl KanbanTicket {
         vars.insert("id", &self.id);
         vars.insert("stage", &self.stage);
         vars.insert("urgent", &urgent);
+        vars.insert("priority", self.priority.as_str());
         vars.insert("trigger_on_quota", &trigger_on_quota);
         if let Some(title) = &self.title {
             vars.insert("title", title);
@@ -406,12 +449,27 @@ transitions:
         assert!(rendered.contains("needs_human"), "{rendered:?}");
     }
 
+    #[test]
+    fn render_stage_description_substitutes_priority() {
+        let config = KanbanConfig::parse(
+            "swimlanes:\n  - id: inbox\n    name: Inbox\n    description: \"priority {{priority}}\"\ntransitions: []\n",
+        )
+        .unwrap();
+        let fm = Frontmatter::parse("---\nkanban_stage: inbox\nkanban_priority: high\n---\n");
+        let ticket = KanbanTicket::from_frontmatter("kanban/foo", &fm).unwrap();
+        assert_eq!(
+            ticket.render_stage_description(&config).unwrap(),
+            "priority high"
+        );
+    }
+
     const FULL: &str = "---\n\
 kanban_stage: doing\n\
 kanban_title: Fix login bug\n\
 kanban_repo: rust_note\n\
 kanban_blocked_reason: needs_access\n\
 kanban_urgent: \"true\"\n\
+kanban_priority: high\n\
 kanban_trigger_on_quota: \"false\"\n\
 kanban_last_actor: ai\n\
 kanban_updated_at: 2026-12-05T10:00:00Z\n\
@@ -433,6 +491,7 @@ kanban_stage_history: \"inbox@human@2026-12-01T09:00:00Z, planning@ai@2026-12-02
         assert_eq!(ticket.repo.as_deref(), Some("rust_note"));
         assert_eq!(ticket.blocked_reason.as_deref(), Some("needs_access"));
         assert!(ticket.urgent);
+        assert_eq!(ticket.priority, Priority::High);
         assert!(!ticket.trigger_on_quota);
         assert_eq!(ticket.last_actor.as_deref(), Some("ai"));
         assert!(ticket.updated_at.is_some());
@@ -462,6 +521,7 @@ kanban_stage_history: \"inbox@human@2026-12-01T09:00:00Z, planning@ai@2026-12-02
         assert!(ticket.repo.is_none());
         assert!(ticket.blocked_reason.is_none());
         assert!(!ticket.urgent);
+        assert_eq!(ticket.priority, Priority::Medium);
         assert!(!ticket.trigger_on_quota);
         assert!(ticket.last_actor.is_none());
         assert!(ticket.updated_at.is_none());
@@ -510,10 +570,23 @@ kanban_stage_history: \"inbox@human@2026-12-01T09:00:00Z, planning@ai@2026-12-02
     }
 
     #[test]
+    fn priority_parses_case_insensitively_and_defaults_medium() {
+        let t = parse("---\nkanban_stage: inbox\nkanban_priority: LOW\n---\n").unwrap();
+        assert_eq!(t.priority, Priority::Low);
+        let t = parse("---\nkanban_stage: inbox\nkanban_priority: \" High \"\n---\n").unwrap();
+        assert_eq!(t.priority, Priority::High);
+        let t = parse("---\nkanban_stage: inbox\nkanban_priority: nonsense\n---\n").unwrap();
+        assert_eq!(t.priority, Priority::Medium);
+        let t = parse("---\nkanban_stage: inbox\n---\n").unwrap();
+        assert_eq!(t.priority, Priority::Medium);
+    }
+
+    #[test]
     fn serializes_stage_and_timestamps() {
         let ticket = parse(FULL).unwrap();
         let json = serde_json::to_value(&ticket).unwrap();
         assert_eq!(json["stage"], "doing");
+        assert_eq!(json["priority"], "high");
         assert_eq!(json["updated_at"], "2026-12-05T10:00:00Z");
         let minimal = parse("---\nkanban_stage: inbox\n---\n").unwrap();
         let json = serde_json::to_value(&minimal).unwrap();

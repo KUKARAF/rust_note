@@ -9,6 +9,9 @@ export interface KanbanSwimlane {
 	name: string;
 }
 
+/** Scheduling priority (`kanban_priority`); orthogonal to the `urgent` flag. */
+export type KanbanPriority = 'low' | 'medium' | 'high';
+
 export interface KanbanTicket {
 	id: string;
 	title: string;
@@ -16,6 +19,7 @@ export interface KanbanTicket {
 	repo: string | null;
 	blocked_reason: string | null;
 	urgent: boolean;
+	priority: KanbanPriority;
 	trigger_on_quota: boolean;
 	last_actor: string | null;
 	/** RFC3339, or null for a ticket that's never had a status/stage touch. */
@@ -33,6 +37,7 @@ export interface KanbanBoard {
 export interface KanbanTicketPatch {
 	stage?: string;
 	urgent?: boolean;
+	priority?: KanbanPriority;
 	trigger_on_quota?: boolean;
 	blocked_reason?: string;
 }
@@ -46,12 +51,14 @@ export function fetchKanbanBoard(): Promise<KanbanBoard> {
 export function createKanbanTicket(
 	title: string,
 	body: string,
-	repo?: string
+	repo?: string,
+	priority?: KanbanPriority
 ): Promise<KanbanTicket> {
 	return apiPost<KanbanTicket>('/api/kanban/tickets', {
 		title,
 		body,
-		...(repo ? { repo } : {})
+		...(repo ? { repo } : {}),
+		...(priority ? { priority } : {})
 	});
 }
 

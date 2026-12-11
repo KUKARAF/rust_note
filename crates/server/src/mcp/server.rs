@@ -350,6 +350,11 @@ struct CreateKanbanTicketArgs {
     /// Which repo/project this concerns, if applicable.
     #[serde(default)]
     repo: Option<String>,
+    /// Scheduling priority: "low", "medium" (the default), or "high"
+    /// (case-insensitive; unrecognized values fall back to medium).
+    /// Orthogonal to the separate `urgent` force-trigger flag.
+    #[serde(default)]
+    priority: Option<String>,
 }
 
 #[tool_router]
@@ -748,7 +753,8 @@ impl McpServer {
                        planning -> doing -> blocked/review -> done), optionally filtered to one \
                        `stage`. Use this to find actionable work: `stage: \"planning\"` or \
                        `stage: \"doing\"` surfaces what you should pick up or continue. Each \
-                       result has id, title, stage, repo, urgent, blocked_reason, updated_at. \
+                       result has id, title, stage, repo, urgent, priority (low/medium/high), \
+                       blocked_reason, updated_at. \
                        Follow up with `read_kanban_ticket` for full detail on one."
     )]
     async fn list_kanban_tickets(
@@ -978,10 +984,16 @@ impl McpServer {
             )]));
         }
         let note_id = format!("{}{}", crate::kanban::KANBAN_NOTE_PREFIX, slug);
+        let priority = args
+            .priority
+            .as_deref()
+            .map(rust_note_core::kanban::Priority::parse)
+            .unwrap_or_default();
         let content = crate::kanban::new_ticket_content(
             &args.title,
             &args.body,
             args.repo.as_deref(),
+            priority,
             actor_str,
         );
         let body = crate::notes::routes::CreateNoteRequest {

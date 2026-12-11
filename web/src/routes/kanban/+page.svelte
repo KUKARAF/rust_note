@@ -14,7 +14,8 @@
 		createKanbanTicket,
 		patchKanbanTicket,
 		type KanbanBoard,
-		type KanbanTicket
+		type KanbanTicket,
+		type KanbanPriority
 	} from '$lib/notes/kanban';
 	import Button from '$lib/design/Button.svelte';
 	import Chip from '$lib/design/Chip.svelte';
@@ -30,6 +31,7 @@
 	let newTitle = $state('');
 	let newRepo = $state('');
 	let newBody = $state('');
+	let newPriority = $state<KanbanPriority>('medium');
 	let creating = $state(false);
 	let createError = $state<string | null>(null);
 
@@ -181,10 +183,11 @@
 		creating = true;
 		createError = null;
 		try {
-			await createKanbanTicket(newTitle.trim(), newBody, newRepo.trim() || undefined);
+			await createKanbanTicket(newTitle.trim(), newBody, newRepo.trim() || undefined, newPriority);
 			newTitle = '';
 			newRepo = '';
 			newBody = '';
+			newPriority = 'medium';
 			newOpen = false;
 			// Simplicity over cleverness: re-fetch the whole board rather than
 			// splicing the new ticket into local state by hand.
@@ -221,6 +224,13 @@
 			{/if}
 			<span class="card-meta">
 				{#if ticket.urgent}<Chip color="danger">urgent</Chip>{/if}
+				{#if ticket.priority === 'high'}
+					<Chip color="orange">high</Chip>
+				{:else if ticket.priority === 'low'}
+					<Chip color="dim" variant="outline">low</Chip>
+				{:else}
+					<Chip color="accent" variant="outline">medium</Chip>
+				{/if}
 				{#if ticket.repo}<span class="card-repo">{ticket.repo}</span>{/if}
 				{#if ticket.updated_at}<span class="card-age">{ago(ticket.updated_at)}</span>{/if}
 			</span>
@@ -272,6 +282,14 @@
 			<div class="new-ticket-actions">
 				<div class="repo">
 					<Input bind:value={newRepo} label="Repo" placeholder="optional, e.g. rust_note" />
+				</div>
+				<div class="kv-input-wrap priority">
+					<label class="kv-textarea-label" for="new-ticket-priority">Priority</label>
+					<select id="new-ticket-priority" class="kv-select" bind:value={newPriority}>
+						<option value="low">Low</option>
+						<option value="medium">Medium</option>
+						<option value="high">High</option>
+					</select>
 				</div>
 				{#if createError}<span class="status-line error">{createError}</span>{/if}
 				<span class="hint">Ctrl/⌘+Enter</span>
@@ -435,6 +453,20 @@
 		border-color: var(--kv-accent);
 		outline: none;
 	}
+	.kv-select {
+		background: var(--surface-input);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-control);
+		padding: 9px 10px;
+		font-family: var(--font-term);
+		font-size: var(--type-body);
+		color: var(--kv-ink);
+		cursor: pointer;
+	}
+	.kv-select:focus {
+		border-color: var(--kv-accent);
+		outline: none;
+	}
 	.new-ticket-actions {
 		display: flex;
 		align-items: flex-end;
@@ -444,6 +476,9 @@
 	.new-ticket-actions .repo {
 		flex: 0 1 16rem;
 		min-width: 10rem;
+	}
+	.new-ticket-actions .priority {
+		gap: var(--space-2);
 		margin-right: auto;
 	}
 	.new-ticket-actions .status-line,

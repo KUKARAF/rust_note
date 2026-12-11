@@ -35,6 +35,7 @@ pub struct CachedTicket {
     pub repo: Option<String>,
     pub blocked_reason: Option<String>,
     pub urgent: bool,
+    pub priority: String,
     pub trigger_on_quota: bool,
     pub last_actor: Option<String>,
     pub updated_at: Option<String>,
@@ -58,13 +59,13 @@ pub async fn sync_note(db: &SqlitePool, note_id: &str, content: &str) -> anyhow:
             let title = resolved_title(&ticket, content);
             sqlx::query(
                 "INSERT INTO kanban_ticket_cache \
-                 (note_id, stage, title, repo, blocked_reason, urgent, trigger_on_quota, last_actor, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 (note_id, stage, title, repo, blocked_reason, urgent, priority, trigger_on_quota, last_actor, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(note_id) DO UPDATE SET \
                  stage = excluded.stage, title = excluded.title, repo = excluded.repo, \
                  blocked_reason = excluded.blocked_reason, urgent = excluded.urgent, \
-                 trigger_on_quota = excluded.trigger_on_quota, last_actor = excluded.last_actor, \
-                 updated_at = excluded.updated_at",
+                 priority = excluded.priority, trigger_on_quota = excluded.trigger_on_quota, \
+                 last_actor = excluded.last_actor, updated_at = excluded.updated_at",
             )
             .bind(&ticket.id)
             .bind(&ticket.stage)
@@ -72,6 +73,7 @@ pub async fn sync_note(db: &SqlitePool, note_id: &str, content: &str) -> anyhow:
             .bind(&ticket.repo)
             .bind(&ticket.blocked_reason)
             .bind(ticket.urgent)
+            .bind(ticket.priority.as_str())
             .bind(ticket.trigger_on_quota)
             .bind(&ticket.last_actor)
             .bind(ticket.updated_at.map(|t| {
@@ -126,8 +128,8 @@ pub async fn rebuild_full(state: &AppState) -> anyhow::Result<()> {
     for (ticket, title) in rows {
         sqlx::query(
             "INSERT INTO kanban_ticket_cache \
-             (note_id, stage, title, repo, blocked_reason, urgent, trigger_on_quota, last_actor, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (note_id, stage, title, repo, blocked_reason, urgent, priority, trigger_on_quota, last_actor, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&ticket.id)
         .bind(&ticket.stage)
@@ -135,6 +137,7 @@ pub async fn rebuild_full(state: &AppState) -> anyhow::Result<()> {
         .bind(&ticket.repo)
         .bind(&ticket.blocked_reason)
         .bind(ticket.urgent)
+        .bind(ticket.priority.as_str())
         .bind(ticket.trigger_on_quota)
         .bind(&ticket.last_actor)
         .bind(ticket.updated_at.map(|t| {
@@ -155,14 +158,14 @@ pub async fn candidates(db: &SqlitePool, stage: Option<&str>) -> anyhow::Result<
     let rows =
         match stage {
             Some(s) => sqlx::query_as::<_, CachedTicket>(
-                "SELECT note_id, stage, title, repo, blocked_reason, urgent, trigger_on_quota, \
+                "SELECT note_id, stage, title, repo, blocked_reason, urgent, priority, trigger_on_quota, \
                  last_actor, updated_at FROM kanban_ticket_cache WHERE stage = ? ORDER BY note_id",
             )
             .bind(s)
             .fetch_all(db)
             .await?,
             None => sqlx::query_as::<_, CachedTicket>(
-                "SELECT note_id, stage, title, repo, blocked_reason, urgent, trigger_on_quota, \
+                "SELECT note_id, stage, title, repo, blocked_reason, urgent, priority, trigger_on_quota, \
                  last_actor, updated_at FROM kanban_ticket_cache ORDER BY note_id",
             )
             .fetch_all(db)

@@ -11,7 +11,7 @@ pub mod routes;
 pub mod scheduler;
 
 use rust_note_core::frontmatter::Frontmatter;
-use rust_note_core::kanban::{Actor, KanbanConfig, KanbanTicket};
+use rust_note_core::kanban::{Actor, KanbanConfig, KanbanTicket, Priority};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -68,6 +68,7 @@ pub struct TicketWire {
     pub repo: Option<String>,
     pub blocked_reason: Option<String>,
     pub urgent: bool,
+    pub priority: Priority,
     pub trigger_on_quota: bool,
     pub last_actor: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -94,6 +95,7 @@ pub fn build_ticket_wire(
         repo: ticket.repo.clone(),
         blocked_reason: ticket.blocked_reason.clone(),
         urgent: ticket.urgent,
+        priority: ticket.priority,
         trigger_on_quota: ticket.trigger_on_quota,
         last_actor: ticket.last_actor.clone(),
         updated_at: ticket.updated_at,
@@ -115,6 +117,7 @@ pub fn build_ticket_wire_from_cache(
 
     let urgent_str = cached.urgent.to_string();
     let trigger_str = cached.trigger_on_quota.to_string();
+    let priority = Priority::parse(&cached.priority);
     let stage_description = config
         .swimlane(&cached.stage)
         .map(|lane| {
@@ -123,6 +126,7 @@ pub fn build_ticket_wire_from_cache(
             vars.insert("stage", &cached.stage);
             vars.insert("title", &cached.title);
             vars.insert("urgent", &urgent_str);
+            vars.insert("priority", priority.as_str());
             vars.insert("trigger_on_quota", &trigger_str);
             if let Some(repo) = &cached.repo {
                 vars.insert("repo", repo);
@@ -141,6 +145,7 @@ pub fn build_ticket_wire_from_cache(
         repo: cached.repo.clone(),
         blocked_reason: cached.blocked_reason.clone(),
         urgent: cached.urgent,
+        priority,
         trigger_on_quota: cached.trigger_on_quota,
         last_actor: cached.last_actor.clone(),
         updated_at: cached
@@ -229,9 +234,16 @@ pub fn apply_move(fm: &mut Frontmatter, to_stage: &str, actor: &str, note: Optio
 }
 
 /// Content for a freshly-created ticket note: `kanban_stage: inbox`
-/// frontmatter (plus `kanban_title`/`kanban_repo` when given) and a
-/// `# <title>` heading followed by `body`.
-pub fn new_ticket_content(title: &str, body: &str, repo: Option<&str>, actor: &str) -> String {
+/// frontmatter (plus `kanban_title`/`kanban_repo` when given, and
+/// `kanban_priority` when non-default) and a `# <title>` heading followed by
+/// `body`.
+pub fn new_ticket_content(
+    title: &str,
+    body: &str,
+    repo: Option<&str>,
+    priority: Priority,
+    actor: &str,
+) -> String {
     let mut fm = Frontmatter {
         fields: Vec::new(),
         raw_extra: Vec::new(),
@@ -244,6 +256,9 @@ pub fn new_ticket_content(title: &str, body: &str, repo: Option<&str>, actor: &s
     }
     if let Some(repo) = repo.map(str::trim).filter(|r| !r.is_empty()) {
         fm.set("kanban_repo", repo);
+    }
+    if priority != Priority::Medium {
+        fm.set("kanban_priority", priority.as_str());
     }
     fm.set("kanban_last_actor", actor);
     fm.set("kanban_updated_at", &now_rfc3339());
@@ -279,6 +294,7 @@ mod tests {
             "Fix login bug",
             "Something is broken.",
             Some("rust_note"),
+            Priority::High,
             "human",
         );
         let fm = Frontmatter::parse(&content);
@@ -287,6 +303,7 @@ mod tests {
         assert_eq!(ticket.stage, "inbox");
         assert_eq!(ticket.title.as_deref(), Some("Fix login bug"));
         assert_eq!(ticket.repo.as_deref(), Some("rust_note"));
+        assert_eq!(ticket.priority, Priority::High);
         assert_eq!(ticket.last_actor.as_deref(), Some("human"));
         assert!(content.contains("# Fix login bug"));
         assert!(content.contains("Something is broken."));
@@ -294,11 +311,15 @@ mod tests {
 
     #[test]
     fn new_ticket_content_without_title_or_repo() {
-        let content = new_ticket_content("", "just a body", None, "ai");
+        let content = new_ticket_content("", "just a body", None, Priority::Medium, "ai");
         let fm = Frontmatter::parse(&content);
         let ticket = KanbanTicket::from_frontmatter("kanban/x", &fm).unwrap();
         assert!(ticket.title.is_none());
         assert!(ticket.repo.is_none());
+        // Default priority stays implicit (no frontmatter key), like the
+        // default-false urgent flag.
+        assert!(fm.get("kanban_priority").is_none());
+        assert_eq!(ticket.priority, Priority::Medium);
         assert!(!content.starts_with("# "));
     }
 

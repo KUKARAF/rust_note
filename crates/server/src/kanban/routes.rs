@@ -15,7 +15,7 @@ use axum_extra::extract::WithRejection;
 use serde::{Deserialize, Serialize};
 
 use rust_note_core::frontmatter::Frontmatter;
-use rust_note_core::kanban::KanbanTicket;
+use rust_note_core::kanban::{KanbanTicket, Priority};
 
 use super::{build_ticket_wire, new_ticket_content, now_rfc3339, TicketWire, KANBAN_NOTE_PREFIX};
 use crate::auth::session::RequireAuth;
@@ -101,6 +101,9 @@ struct CreateTicketRequest {
     body: String,
     #[serde(default)]
     repo: Option<String>,
+    /// `low` | `medium` | `high`, case-insensitive; missing/invalid → medium.
+    #[serde(default)]
+    priority: Option<String>,
 }
 
 async fn create_ticket(
@@ -115,7 +118,18 @@ async fn create_ticket(
         ));
     }
     let note_id = format!("{KANBAN_NOTE_PREFIX}{slug}");
-    let content = new_ticket_content(&req.title, &req.body, req.repo.as_deref(), "human");
+    let priority = req
+        .priority
+        .as_deref()
+        .map(Priority::parse)
+        .unwrap_or_default();
+    let content = new_ticket_content(
+        &req.title,
+        &req.body,
+        req.repo.as_deref(),
+        priority,
+        "human",
+    );
 
     // Reuses the existing create-note path (own lock, own commit, own ACL
     // registration) rather than reinventing it — see docs/kanban.md's
@@ -152,6 +166,9 @@ struct PatchTicketRequest {
     stage: Option<String>,
     #[serde(default)]
     urgent: Option<bool>,
+    /// `low` | `medium` | `high`, case-insensitive; invalid → medium.
+    #[serde(default)]
+    priority: Option<String>,
     #[serde(default)]
     trigger_on_quota: Option<bool>,
     #[serde(default)]
@@ -211,6 +228,10 @@ async fn patch_ticket(
     }
     if let Some(urgent) = patch.urgent {
         fm.set("kanban_urgent", if urgent { "true" } else { "false" });
+        changed = true;
+    }
+    if let Some(priority) = &patch.priority {
+        fm.set("kanban_priority", Priority::parse(priority).as_str());
         changed = true;
     }
     if let Some(trigger_on_quota) = patch.trigger_on_quota {
@@ -353,6 +374,7 @@ mod tests {
                     title: "Fix login bug".to_string(),
                     body: "Users can't log in on mobile.".to_string(),
                     repo: Some("rust_note".to_string()),
+                    priority: Some("HIGH".to_string()),
                 }),
                 std::marker::PhantomData,
             ),
@@ -364,6 +386,7 @@ mod tests {
         assert_eq!(created.stage, "inbox");
         assert_eq!(created.title, "Fix login bug");
         assert_eq!(created.repo.as_deref(), Some("rust_note"));
+        assert_eq!(created.priority, Priority::High);
         assert!(!created.stage_description.is_empty());
 
         let board = get_board(State(state.clone()), RequireAuth("alice".to_string()))
@@ -374,6 +397,8 @@ mod tests {
         assert_eq!(board.swimlanes[0].id, "inbox");
         assert_eq!(board.tickets.len(), 1);
         assert_eq!(board.tickets[0].id, "kanban/fix-login-bug");
+        // The cache-backed board path carries priority too.
+        assert_eq!(board.tickets[0].priority, Priority::High);
     }
 
     #[tokio::test]
@@ -387,6 +412,7 @@ mod tests {
                     title: "   ".to_string(),
                     body: String::new(),
                     repo: None,
+                    priority: None,
                 }),
                 std::marker::PhantomData,
             ),
@@ -394,6 +420,62 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn priority_defaults_medium_and_invalid_degrades_to_medium() {
+        let (state, _n, _d) = test_state().await;
+        let created = create_ticket(
+            State(state.clone()),
+            RequireAuth("alice".to_string()),
+            WithRejection(
+                Json(CreateTicketRequest {
+                    title: "Priority ticket".to_string(),
+                    body: String::new(),
+                    repo: None,
+                    priority: None,
+                }),
+                std::marker::PhantomData,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(created.priority, Priority::Medium);
+
+        let patched = patch_ticket(
+            State(state.clone()),
+            RequireAuth("alice".to_string()),
+            Path(created.id.clone()),
+            WithRejection(
+                Json(PatchTicketRequest {
+                    priority: Some("nonsense".to_string()),
+                    ..Default::default()
+                }),
+                std::marker::PhantomData,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(patched.priority, Priority::Medium);
+
+        let patched = patch_ticket(
+            State(state.clone()),
+            RequireAuth("alice".to_string()),
+            Path(created.id),
+            WithRejection(
+                Json(PatchTicketRequest {
+                    priority: Some(" High ".to_string()),
+                    ..Default::default()
+                }),
+                std::marker::PhantomData,
+            ),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(patched.priority, Priority::High);
     }
 
     #[tokio::test]
@@ -407,6 +489,7 @@ mod tests {
                     title: "Ticket A".to_string(),
                     body: String::new(),
                     repo: None,
+                    priority: None,
                 }),
                 std::marker::PhantomData,
             ),
@@ -423,6 +506,7 @@ mod tests {
                 Json(PatchTicketRequest {
                     stage: Some("blocked".to_string()),
                     urgent: Some(true),
+                    priority: Some("low".to_string()),
                     blocked_reason: Some("needs_human".to_string()),
                     ..Default::default()
                 }),
@@ -434,6 +518,7 @@ mod tests {
         .0;
         assert_eq!(patched.stage, "blocked");
         assert!(patched.urgent);
+        assert_eq!(patched.priority, Priority::Low);
         assert_eq!(patched.blocked_reason.as_deref(), Some("needs_human"));
         assert_eq!(patched.last_actor.as_deref(), Some("human"));
         assert!(patched.updated_at.is_some());
@@ -527,6 +612,7 @@ mod tests {
                     title: "Private ticket".to_string(),
                     body: String::new(),
                     repo: None,
+                    priority: None,
                 }),
                 std::marker::PhantomData,
             ),
@@ -563,6 +649,7 @@ mod tests {
                     title: "Ticket B".to_string(),
                     body: String::new(),
                     repo: None,
+                    priority: None,
                 }),
                 std::marker::PhantomData,
             ),

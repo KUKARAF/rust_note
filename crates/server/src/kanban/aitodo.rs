@@ -134,7 +134,13 @@ async fn ensure_ticket_exists(
         .await
         .map_err(AppError::Internal)?;
 
-    let ticket_content = new_ticket_content(title, body, None, actor);
+    let ticket_content = new_ticket_content(
+        title,
+        body,
+        None,
+        rust_note_core::kanban::Priority::Medium,
+        actor,
+    );
     let _ =
         crate::notes::routes::write_note(state, actor_user_id, note_id, &rel_path, &ticket_content)
             .await?;

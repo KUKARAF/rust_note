@@ -25,6 +25,7 @@ which is intentionally incapable of nested YAML/lists.
 | `kanban_repo` | string | optional — which repo this concerns |
 | `kanban_blocked_reason` | string | free text, meaningful when `kanban_stage: blocked` (e.g. "needs_human", "needs_access") |
 | `kanban_urgent` | `"true"`/`"false"` | force-trigger-asap flag |
+| `kanban_priority` | `"low"` \| `"medium"` \| `"high"` | scheduling priority, parsed case-insensitively; missing/invalid defaults to `"medium"`. Orthogonal to `kanban_urgent` — a ticket can be any priority and urgent (or not) independently |
 | `kanban_trigger_on_quota` | `"true"`/`"false"` | run this as soon as a fresh usage quota window opens (quota tracking itself is future work — this is just the flag the future scheduler will read) |
 | `kanban_last_actor` | `"human"` \| `"ai"` | who last touched stage/status — drives nothing by itself, just traceability |
 | `kanban_updated_at` | RFC3339 | last stage-or-status-touch timestamp |
@@ -83,7 +84,7 @@ transitions:
 
 - `description` supports `{{var}}` substitution against the ticket's own
   fields (`title`, `repo`, `blocked_reason`, `stage`, `id`, `urgent`,
-  `trigger_on_quota`). Unknown/absent vars substitute to `""`. This is plain
+  `priority`, `trigger_on_quota`). Unknown/absent vars substitute to `""`. This is plain
   string replace — no templating engine needed.
 - "No doomlooping" (blocked always needs a human) is **not** a hardcoded
   rule — it falls out of the generic `editable_by` mechanism: every
@@ -130,7 +131,7 @@ deferred. The stub:
 ## MCP tools (new)
 
 - `list_kanban_tickets(stage: Option<String>) -> Vec<TicketSummary>` — id,
-  title, stage, repo, urgent, blocked_reason, updated_at.
+  title, stage, repo, urgent, priority, blocked_reason, updated_at.
 - `read_kanban_ticket(note_id) -> TicketDetail` — full ticket fields + body
   + the current swimlane's `description` with `{{vars}}` already
   substituted + the list of stages this ticket could legally move to for
@@ -142,16 +143,17 @@ deferred. The stub:
 - `append_kanban_status(note_id, text)` — appends one short status line to
   the body (for "doing" updates) and bumps `kanban_updated_at` /
   `kanban_last_actor`; does not change stage.
-- `create_kanban_ticket(title, body, repo: Option<String>) -> note_id` —
-  creates a new note with `kanban_stage: inbox`.
+- `create_kanban_ticket(title, body, repo: Option<String>, priority: Option<String>) -> note_id` —
+  creates a new note with `kanban_stage: inbox`. `priority` is
+  `"low"`/`"medium"`/`"high"` (case-insensitive; missing/invalid → medium).
 
 ## REST API (for the web UI)
 
 - `GET /api/kanban/board` — `{ swimlanes: [...from config, in order], tickets: [...] }`,
   each ticket carrying its rendered-for-itself swimlane description.
-- `POST /api/kanban/tickets` — create (title, body, repo).
+- `POST /api/kanban/tickets` — create (title, body, repo, priority).
 - `PATCH /api/kanban/tickets/:id` — free-form update (`stage`, `urgent`,
-  `trigger_on_quota`, `blocked_reason`); **not** graph-validated (see
+  `priority`, `trigger_on_quota`, `blocked_reason`); **not** graph-validated (see
   enforcement split above).
 - `POST /api/kanban/tickets/status` — append a short status line (lets a
   human leave the same kind of note the LLM leaves). Takes `id` in the
@@ -329,6 +331,7 @@ alone.
       "repo": "rust_note",
       "blocked_reason": null,
       "urgent": false,
+      "priority": "medium",
       "trigger_on_quota": false,
       "last_actor": "ai",
       "updated_at": "2026-12-05T10:00:00Z",
@@ -339,9 +342,9 @@ alone.
 ```
 `swimlanes` order is the board's column order (as declared in `config/kanban.yaml`). `id` is the note id (same id you'd pass to `GET /api/notes/{*path}`, URL-path-encode slashes the same way the existing notes routes already do).
 
-`POST /api/kanban/tickets` — request `{ "title": "...", "body": "...", "repo": "..." }` (`repo` optional) → same ticket-object shape as one entry of `tickets` above (`stage` will be `"inbox"`).
+`POST /api/kanban/tickets` — request `{ "title": "...", "body": "...", "repo": "...", "priority": "medium" }` (`repo` and `priority` optional; `priority` is `"low"`/`"medium"`/`"high"`, case-insensitive, missing/invalid → `"medium"`) → same ticket-object shape as one entry of `tickets` above (`stage` will be `"inbox"`).
 
-`PATCH /api/kanban/tickets/:id` — request is a **partial** object, any subset of `{ "stage", "urgent", "trigger_on_quota", "blocked_reason" }` → returns the updated ticket object. Not graph-validated (human path).
+`PATCH /api/kanban/tickets/:id` — request is a **partial** object, any subset of `{ "stage", "urgent", "priority", "trigger_on_quota", "blocked_reason" }` → returns the updated ticket object. Not graph-validated (human path).
 
 `POST /api/kanban/tickets/status` — request `{ "id": "...", "text": "..." }` → `204 No Content` on success (frontend should just re-fetch the board, or optimistically patch its local `tickets` list). **Not** `POST /api/kanban/tickets/:id/status` as originally specified — axum/matchit can't route a literal subpath after the `{*id}` wildcard the `PATCH` route needs (ticket ids contain `/`), the same limitation `crates/server/src/share/mod.rs`'s doc comment already documents for `/api/notes/{*path}`. Same workaround: the id moves into the body instead of the path.
 
@@ -351,6 +354,9 @@ Errors follow whatever this codebase's existing `AppError`/`AppResult` JSON erro
 
 New route `web/src/routes/kanban/+page.svelte`: real columns (one per
 swimlane, in config order), cards draggable between columns, each card
-showing title / repo / urgent badge / blocked_reason (if blocked) / latest
-status line. One new nav link in `web/src/routes/+layout.svelte` alongside
-the existing `Todos`/`Stats`/`Body fat` links.
+showing title / repo / urgent badge / priority chip (low = dim, medium =
+neutral green, high = amber; the red urgent chip keeps visual precedence) /
+blocked_reason (if blocked) / latest status line. The create form has a
+priority select defaulting to Medium. One new nav link in
+`web/src/routes/+layout.svelte` alongside the existing `Todos`/`Stats`/
+`Body fat` links.
