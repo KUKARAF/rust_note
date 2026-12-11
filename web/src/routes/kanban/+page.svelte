@@ -15,7 +15,6 @@
 		type KanbanBoard,
 		type KanbanTicket
 	} from '$lib/notes/kanban';
-	import Card from '$lib/design/Card.svelte';
 	import Button from '$lib/design/Button.svelte';
 	import Chip from '$lib/design/Chip.svelte';
 	import Input from '$lib/design/Input.svelte';
