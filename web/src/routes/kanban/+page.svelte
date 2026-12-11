@@ -6,6 +6,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { ApiError } from '$lib/api/client';
+	import { IS_APP } from '$lib/api/deviceToken';
 	import { flagLoginRequired } from '$lib/stores/auth';
 	import { encodeNotePath } from '$lib/notes/path';
 	import {
@@ -25,6 +26,7 @@
 	let loadError = $state<string | null>(null);
 
 	let newOpen = $state(false);
+	let titleEl = $state<HTMLInputElement | undefined>(undefined);
 	let newTitle = $state('');
 	let newRepo = $state('');
 	let newBody = $state('');
@@ -35,6 +37,10 @@
 	let urgentOnly = $state(false);
 	let draggingId = $state<string | null>(null);
 	let dragOverStage = $state<string | null>(null);
+
+	$effect(() => {
+		if (newOpen) titleEl?.focus();
+	});
 
 	const visible = $derived(
 		board
@@ -222,7 +228,7 @@
 	</li>
 {/snippet}
 
-<div class="kanban-page">
+<div class="kanban-page" class:app-mode={IS_APP}>
 	<div class="kanban-header">
 		<div class="title-wrap">
 			<SectionTitle>Kanban</SectionTitle>
@@ -254,12 +260,7 @@
 				void submitNewTicket();
 			}}
 		>
-			<div class="new-row">
-				<div class="grow">
-					<Input bind:value={newTitle} label="Title" placeholder="Ticket title" />
-				</div>
-				<div class="repo"><Input bind:value={newRepo} label="Repo" placeholder="optional" /></div>
-			</div>
+			<Input bind:el={titleEl} bind:value={newTitle} label="Title" placeholder="Ticket title" />
 			<div class="kv-input-wrap">
 				<label class="kv-textarea-label" for="new-ticket-body">Body</label>
 				<textarea
@@ -269,6 +270,9 @@
 					bind:value={newBody}></textarea>
 			</div>
 			<div class="new-ticket-actions">
+				<div class="repo">
+					<Input bind:value={newRepo} label="Repo" placeholder="optional, e.g. rust_note" />
+				</div>
 				{#if createError}<span class="status-line error">{createError}</span>{/if}
 				<span class="hint">Ctrl/⌘+Enter</span>
 				<Button variant="primary" size="sm" disabled={creating} onclick={submitNewTicket}>
@@ -312,11 +316,17 @@
 </div>
 
 <style>
+	/* Fill the viewport below the app chrome: top nav (~51px) + content
+	   gutters (2 × 14px) ≈ 5rem, plus safe-area insets. The app build has no
+	   top nav, only the gutters (2rem). */
 	.kanban-page {
 		display: flex;
 		flex-direction: column;
-		height: calc(100dvh - 9rem);
+		height: calc(100dvh - 5rem - var(--safe-top) - var(--safe-bottom));
 		min-height: 24rem;
+	}
+	.kanban-page.app-mode {
+		height: calc(100dvh - 2rem - var(--safe-top) - var(--safe-bottom));
 	}
 	.kanban-header {
 		display: flex;
@@ -367,10 +377,22 @@
 		border-radius: var(--radius-control);
 		cursor: pointer;
 	}
+	.toggle:hover {
+		color: var(--kv-ink);
+		border-color: var(--kv-dim);
+	}
+	.toggle:focus-visible {
+		outline: 1px solid var(--kv-accent);
+		outline-offset: 2px;
+	}
 	.toggle.on {
 		color: var(--kv-danger);
 		border-color: var(--kv-danger);
 		background: color-mix(in srgb, var(--kv-danger) 10%, transparent);
+	}
+	.toggle.on:hover {
+		color: var(--kv-danger);
+		border-color: var(--kv-danger);
 	}
 
 	.new-ticket {
@@ -382,16 +404,6 @@
 		background: var(--surface-card);
 		border: 1px solid var(--border-accent);
 		border-radius: var(--radius-card);
-	}
-	.new-row {
-		display: flex;
-		gap: var(--space-3);
-	}
-	.new-row .grow {
-		flex: 1;
-	}
-	.new-row .repo {
-		flex: 0 0 14rem;
 	}
 	.kv-input-wrap {
 		display: flex;
@@ -415,8 +427,9 @@
 		font-family: var(--font-term);
 		font-size: var(--type-body);
 		color: var(--kv-ink);
-		min-height: 6rem;
+		min-height: 200px;
 		resize: vertical;
+		line-height: 1.3;
 	}
 	.kv-textarea:focus {
 		border-color: var(--kv-accent);
@@ -424,14 +437,23 @@
 	}
 	.new-ticket-actions {
 		display: flex;
-		align-items: center;
-		justify-content: flex-end;
+		align-items: flex-end;
+		flex-wrap: wrap;
 		gap: var(--space-4);
+	}
+	.new-ticket-actions .repo {
+		flex: 0 1 16rem;
+		min-width: 10rem;
+		margin-right: auto;
+	}
+	.new-ticket-actions .status-line,
+	.new-ticket-actions .hint {
+		padding-bottom: 8px;
 	}
 	.hint {
 		font-family: var(--font-term);
 		font-size: var(--type-meta);
-		color: var(--kv-faint);
+		color: var(--kv-dim);
 	}
 
 	.board {
@@ -499,11 +521,23 @@
 		gap: var(--space-3);
 		flex: 1;
 		overflow-y: auto;
+		scrollbar-width: thin;
+		scrollbar-color: var(--kv-faint) transparent;
+	}
+	.column-cards::-webkit-scrollbar {
+		width: 6px;
+	}
+	.column-cards::-webkit-scrollbar-thumb {
+		background: var(--kv-faint);
+		border-radius: 3px;
+	}
+	.column-cards::-webkit-scrollbar-thumb:hover {
+		background: var(--kv-dim);
 	}
 	.column-empty {
 		font-family: var(--font-term);
 		font-size: var(--type-meta);
-		color: var(--kv-faint);
+		color: var(--kv-dim);
 		text-align: center;
 		padding: var(--space-5) 0;
 		border: 1px dashed var(--border-default);
@@ -538,6 +572,9 @@
 	}
 	.kanban-card.dragging {
 		opacity: 0.4;
+	}
+	.kanban-card.is-urgent {
+		border-left: 2px solid var(--kv-danger);
 	}
 	.kanban-card.is-done {
 		opacity: 0.6;
@@ -574,7 +611,7 @@
 	}
 	.card-age {
 		margin-left: auto;
-		color: var(--kv-placeholder);
+		color: var(--kv-dim);
 	}
 	.card-blocked {
 		font-family: var(--font-term);
